@@ -64,7 +64,21 @@ def drop_privileges(user, group=None, log_file=None):
         logger.error("Failed to drop privileges: %s", e)
         sys.exit(1)
 
+def format_client_ip(ip):
+    """Strip IPv4-mapped IPv6 prefix (::ffff:) for cleaner logs."""
+    if isinstance(ip, str) and ip.lower().startswith("::ffff:"):
+        return ip[7:]
+    return ip
+
 def process_dns_query(data, protocol_name, client_ip, client_port):
+    client_ip = format_client_ip(client_ip)
+    if not data or len(data) < 12:
+        logger.warning(
+            "%s unparsable/invalid request from %s:%s - packet too short (%d bytes)",
+            protocol_name, client_ip, client_port, len(data) if data else 0,
+        )
+        raise ValueError("Invalid DNS packet")
+
     try:
         request = DNSRecord.parse(data)
         # RFC 1035: Never reply to response packets (QR=1) to prevent reflection/amplification loops
@@ -89,7 +103,7 @@ def process_dns_query(data, protocol_name, client_ip, client_port):
         return reply.pack()
     except Exception as e:
         logger.warning("%s unparsable/invalid request from %s:%s - %s", protocol_name, client_ip, client_port, str(e))
-        raise ValueError("Invalid DNS packet")
+        raise ValueError("Invalid DNS packet") from None
 
 class ThreadPoolMixIn:
     def process_request_thread(self, request, client_address):
@@ -99,6 +113,15 @@ class ThreadPoolMixIn:
             self.handle_error(request, client_address)
         finally:
             self.shutdown_request(request)
+
+    def handle_error(self, request, client_address):
+        exc_type, exc_value, _ = sys.exc_info()
+        client_ip = format_client_ip(client_address[0]) if client_address else "Unknown"
+        client_port = client_address[1] if client_address and len(client_address) > 1 else 0
+        if exc_type is not None and issubclass(exc_type, (ssl.SSLError, TimeoutError, socket.timeout, OSError)):
+            logger.debug("Connection error from %s:%s - %s", client_ip, client_port, exc_value)
+            return
+        logger.exception("Unhandled error for request from %s:%s", client_ip, client_port)
 
     def process_request(self, request, client_address):
         self.executor.submit(self.process_request_thread, request, client_address)
@@ -138,14 +161,23 @@ class PoolTCPServer(ThreadPoolMixIn, socketserver.TCPServer):
         super().__init__((bind_host, server_address[1]), RequestHandlerClass, bind_and_activate)
 
     def finish_request(self, request, client_address):
+        ssl_sock = None
         if self.ssl_context:
             request.settimeout(5.0)  # Handshake timeout
             try:
-                request = self.ssl_context.wrap_socket(request, server_side=True)
+                ssl_sock = self.ssl_context.wrap_socket(request, server_side=True)
+                request = ssl_sock
             except Exception as e:
-                logger.debug("TLS handshake failed for %s:%s - %s", client_address[0], client_address[1], e)
+                logger.debug("TLS handshake failed for %s:%s - %s", format_client_ip(client_address[0]), client_address[1], e)
                 return
-        self.RequestHandlerClass(request, client_address, self)
+        try:
+            self.RequestHandlerClass(request, client_address, self)
+        finally:
+            if ssl_sock is not None:
+                try:
+                    ssl_sock.close()
+                except OSError:
+                    pass
 
     def server_bind(self):
         if self.address_family == socket.AF_INET6:
@@ -180,12 +212,12 @@ class BaseRequestHandler(socketserver.BaseRequestHandler):
             response = process_dns_query(data, self.PROTOCOL_NAME, self.client_address[0], self.client_address[1])
             if response is not None:
                 self.send_data(response)
-        except (ConnectionResetError, BrokenPipeError, TimeoutError, socket.timeout):
-            pass
+        except (ssl.SSLError, TimeoutError, socket.timeout, OSError) as e:
+            logger.debug("%s connection error from %s:%s - %s", self.PROTOCOL_NAME, format_client_ip(self.client_address[0]), self.client_address[1], e)
         except ValueError:
             pass
-        except Exception as e:
-            logger.exception("Error handling request from %s:%s", self.client_address[0], self.client_address[1])
+        except Exception:
+            logger.exception("Error handling request from %s:%s", format_client_ip(self.client_address[0]), self.client_address[1])
 
 class DoHRequestHandler(http.server.BaseHTTPRequestHandler):
     MAX_DOH_PAYLOAD = 65535  # Max standard DNS message size
@@ -206,7 +238,11 @@ class DoHRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
             self.wfile.write(response)
-        except Exception as e:
+        except (ssl.SSLError, TimeoutError, socket.timeout, OSError) as e:
+            logger.debug("DoH connection error from %s:%s - %s", format_client_ip(self.client_address[0]), self.client_address[1], e)
+        except ValueError:
+            self.send_error(400, "Bad Request")
+        except Exception:
             self.send_error(400, "Bad Request")
 
     def do_OPTIONS(self):
@@ -309,12 +345,14 @@ class TCPRequestHandler(BaseRequestHandler):
                 response = process_dns_query(data, self.PROTOCOL_NAME, self.client_address[0], self.client_address[1])
                 if response is not None:
                     self.send_data(response)
-            except (ConnectionResetError, BrokenPipeError, TimeoutError, socket.timeout):
+            except (ssl.SSLError, TimeoutError, socket.timeout, OSError) as e:
+                logger.debug("%s connection closed/timeout from %s:%s - %s", self.PROTOCOL_NAME, format_client_ip(self.client_address[0]), self.client_address[1], e)
                 break
-            except ValueError:
+            except ValueError as e:
+                logger.debug("%s rejected invalid packet from %s:%s - %s", self.PROTOCOL_NAME, format_client_ip(self.client_address[0]), self.client_address[1], e)
                 break
-            except Exception as e:
-                logger.exception("Error handling request from %s:%s", self.client_address[0], self.client_address[1])
+            except Exception:
+                logger.exception("Error handling request from %s:%s", format_client_ip(self.client_address[0]), self.client_address[1])
                 break
 
 
@@ -347,32 +385,53 @@ def start_doq_server(cert, key, host, port, ready_event):
 
         def quic_event_received(self, event):
             if isinstance(event, StreamDataReceived):
+                stream_id = event.stream_id
                 try:
-                    stream_id = event.stream_id
+                    max_packet = TCPRequestHandler.MAX_DNS_PACKET
                     if stream_id not in self._buffers:
                         self._buffers[stream_id] = bytearray()
-                    self._buffers[stream_id].extend(event.data)
                     buf = self._buffers[stream_id]
+                    buf.extend(event.data)
+
+                    if len(buf) > max_packet + 2:
+                        self._buffers.pop(stream_id, None)
+                        logger.debug("DoQ stream %s exceeded max packet size (%d bytes)", stream_id, len(buf))
+                        return
 
                     # RFC 9250: Each DoQ stream carries a 2-byte length-prefixed DNS message
                     if len(buf) >= 2:
                         sz = struct.unpack('>H', buf[:2])[0]
+                        if sz == 0 or sz > max_packet:
+                            self._buffers.pop(stream_id, None)
+                            logger.debug("DoQ stream %s invalid length prefix (%d bytes)", stream_id, sz)
+                            return
                         if len(buf) >= 2 + sz:
                             dns_data = bytes(buf[2:2 + sz])
-                            del self._buffers[stream_id]
+                            self._buffers.pop(stream_id, None)
 
                             paths = self._quic._network_paths
                             if paths:
-                                client_ip, client_port = paths[0].addr[0], paths[0].addr[1]
+                                client_ip = format_client_ip(paths[0].addr[0])
+                                client_port = paths[0].addr[1]
                             else:
                                 client_ip, client_port = "Unknown", 0
 
-                            response = process_dns_query(dns_data, "DoQ", client_ip, client_port)
+                            try:
+                                response = process_dns_query(dns_data, "DoQ", client_ip, client_port)
+                            except ValueError:
+                                return
+
                             if response is not None:
                                 prefixed = struct.pack('>H', len(response)) + response
                                 self._quic.send_stream_data(stream_id, prefixed, end_stream=True)
                                 self.transmit()
+                            return
+
+                    if event.end_stream:
+                        self._buffers.pop(stream_id, None)
+                        logger.debug("DoQ stream %s ended with incomplete packet", stream_id)
                 except Exception as e:
+                    self._buffers.pop(stream_id, None)
                     logger.error("DoQ error: %s", e)
 
     loop = asyncio.new_event_loop()
@@ -414,6 +473,7 @@ def main():
         'key': None,
         'max_log_size': 5,
         'log_file': 'dns_log.txt',
+        'log_level': 'INFO',
         'workers': 100,
         'user': None,
         'group': None,
@@ -430,7 +490,7 @@ def main():
             for k in ['port', 'tls_port', 'doh_port', 'doq_port', 'max_log_size', 'workers']:
                 if k in sec:
                     defaults[k] = sec.getint(k)
-            for k in ['cert', 'key', 'log_file', 'host', 'user', 'group']:
+            for k in ['cert', 'key', 'log_file', 'log_level', 'host', 'user', 'group']:
                 if k in sec:
                     defaults[k] = sec.get(k)
 
@@ -453,6 +513,7 @@ def main():
     parser.add_argument('--key', type=str, default=None, help='Path to the TLS private key file (required for DoT/DoH/DoQ).')
     parser.add_argument('--max-log-size', type=int, default=None, help='Maximum log file size in MB.')
     parser.add_argument('--log-file', type=str, default=None, help='Path to the log file (default: dns_log.txt).')
+    parser.add_argument('--log-level', type=str.upper, choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'], default=None, help='Logging verbosity level (default: INFO).')
     parser.add_argument('--workers', type=int, default=None, help='Maximum number of threads for processing requests (default: 100).')
     parser.add_argument('--user', type=str, default=None, help='Drop privileges to this user after binding sockets (Linux only).')
     parser.add_argument('--group', type=str, default=None, help='Drop privileges to this group after binding sockets (Linux only). Defaults to the user\'s primary group.')
@@ -475,11 +536,16 @@ def main():
     if (config['tls'] or config['doh'] or config['doq']) and (not config['cert'] or not config['key']):
         parser.error("--tls, --doh, and --doq require --cert and --key to be provided.")
 
-    logger.setLevel(logging.INFO)
+    level_name = str(config['log_level']).upper()
+    if level_name not in {'DEBUG', 'INFO', 'WARNING', 'ERROR'}:
+        parser.error(f"Invalid log_level '{config['log_level']}'. Choose from DEBUG, INFO, WARNING, ERROR.")
+    log_level = getattr(logging, level_name)
+
+    logger.setLevel(log_level)
     fh = RotatingFileHandler(config['log_file'], maxBytes=config['max_log_size']*1024*1024, backupCount=5)
-    fh.setLevel(logging.INFO)
+    fh.setLevel(log_level)
     ch = logging.StreamHandler()
-    ch.setLevel(logging.INFO)
+    ch.setLevel(log_level)
     formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
     fh.setFormatter(formatter)
     ch.setFormatter(formatter)

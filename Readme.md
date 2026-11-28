@@ -76,6 +76,7 @@ python nxdns.py --udp --tcp
 | `--workers` | integer | `100` | Max worker threads for handling concurrent queries |
 | `--max-log-size` | integer | `5` | Max log file size in MB before rotation (keeps up to 5 backups) |
 | `--log-file` | string | `dns_log.txt` | Path to output log file |
+| `--log-level` | string | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `--user` | string | `None` | Drop root privileges to this system user after socket binding (Linux only) |
 | `--group` | string | `None` | Drop root privileges to this group after socket binding (Linux only) |
 
@@ -132,6 +133,7 @@ tcp = true
 workers = 100
 max_log_size = 5
 log_file = dns_log.txt
+# log_level = INFO
 
 # Privilege dropping (Linux only - highly recommended for production)
 # user = nxdns
